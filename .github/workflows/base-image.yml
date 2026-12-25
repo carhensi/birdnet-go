@@ -15,7 +15,9 @@ name: Container base image
 #   - workflow_call (build-if-missing): the app publish pipeline
 #     (docker-build-push.yml) calls this before building so a release can never
 #     race a missing base. NOT triggered on push-to-main, which avoids two app
-#     builds concurrently regenerating the same base tag.
+#     builds concurrently regenerating the same base tag. The release image
+#     rebuild (release-image-rebuild.yml) passes force and the release tag as
+#     ref, to refresh the base of the published release.
 #   - schedule (monthly) / workflow_dispatch (force): refreshes the base so Debian
 #     and ffmpeg security updates flow into a freshly built base at least monthly
 #     even when the recipe (and thus the tag) is unchanged. This is the one
@@ -31,6 +33,11 @@ on:
         required: false
         type: boolean
         default: false
+      ref:
+        description: "Git ref whose base recipe is built (default: the ref that triggered the run)"
+        required: false
+        type: string
+        default: ""
     outputs:
       base-ref:
         description: "Digest-pinned base image reference (ghcr.io/<repo>-base@sha256:...)"
@@ -60,6 +67,9 @@ jobs:
       - name: Checkout code
         uses: actions/checkout@v7
         with:
+          # Empty on schedule, workflow_dispatch and callers that pass no ref:
+          # checkout then uses the ref that triggered the run.
+          ref: ${{ inputs.ref }}
           persist-credentials: false
 
       - name: Set up Docker Buildx

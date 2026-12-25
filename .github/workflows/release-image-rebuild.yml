@@ -1,0 +1,186 @@
+name: Release image security rebuild
+
+# The release image is built once, so Debian security updates published after a
+# release never reach it. Every day this asks apt in the image of the latest
+# release for pending upgrades and, if there are any, rebuilds the image from
+# the release tag on a fresh base and publishes it under the same tags.
+
+on:
+  schedule:
+    - cron: "37 3 * * *"
+  workflow_dispatch:
+    inputs:
+      force:
+        description: "Rebuild even if apt offers no upgrades"
+        required: false
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-image-rebuild
+  cancel-in-progress: false
+
+jobs:
+  release:
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      packages: read
+    outputs:
+      tag: ${{ steps.release.outputs.tag }}
+      image: ${{ steps.release.outputs.image }}
+    steps:
+      - &login
+        name: Login to GitHub Container Registry
+        run: echo "${{ secrets.GITHUB_TOKEN }}" | docker login ghcr.io -u "${{ github.actor }}" --password-stdin
+
+      - name: Pin both checks to the same release manifest
+        id: release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          tag=$(gh release view --repo "$GITHUB_REPOSITORY" --json tagName --jq .tagName)
+          [[ "$tag" =~ ^[A-Za-z0-9][A-Za-z0-9._-]*$ ]] || exit 1
+          repo="ghcr.io/${GITHUB_REPOSITORY,,}"
+          if ! digest=$(docker buildx imagetools inspect "$repo:$tag" --format '{{.Manifest.Digest}}'); then
+            echo "::warning::$repo:$tag is not published (yet); nothing to check"
+            exit 0
+          fi
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+          echo "image=$repo@$digest" >> "$GITHUB_OUTPUT"
+
+  # Run apt natively on each platform. Keep separate labels so a fix on
+  # either architecture can trigger one shared multi-platform rebuild.
+  amd64:
+    needs: release
+    if: needs.release.outputs.tag != ''
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      packages: read
+    outputs:
+      rebuild: ${{ steps.check.outputs.rebuild }}
+      label: ${{ steps.check.outputs.label }}
+    steps: &checks
+      - *login
+      - name: Check for pending Debian upgrades
+        id: check
+        env:
+          IMAGE: ${{ needs.release.outputs.image }}
+          LABEL: io.github.tphakala.birdnet-go.security-rebuild
+        run: |
+          set -euo pipefail
+          arch=$(dpkg --print-architecture)
+          docker pull -q --platform "linux/$arch" "$IMAGE"
+          pending=$(docker run --rm --platform "linux/$arch" --user 0 --entrypoint sh "$IMAGE" -c \
+            'apt-get update -qq --error-on=any >/dev/null && apt-get -s dist-upgrade' |
+            awk '$1 == "Inst"' | LC_ALL=C sort)
+          if [[ -z "$pending" ]]; then
+            echo "No pending Debian upgrades on $arch." >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+          printf 'Pending Debian upgrades on %s\n\n~~~\n%s\n~~~\n' "$arch" "$pending" >> "$GITHUB_STEP_SUMMARY"
+
+          # The label records the upgrades a rebuild was started for, so a
+          # release whose Dockerfile cannot install them is not rebuilt daily.
+          fingerprint=$(printf '%s\n' "$pending" | sha256sum | cut -c1-16)
+          key="$LABEL.$arch"
+          last=$(docker inspect --format "{{ index .Config.Labels \"$key\" }}" "$IMAGE")
+          echo "label=$key=$fingerprint" >> "$GITHUB_OUTPUT"
+          if [[ "$fingerprint" == "$last" ]]; then
+            echo "::warning::The last rebuild did not install these $arch upgrades; not rebuilding again"
+          else
+            echo "rebuild=true" >> "$GITHUB_OUTPUT"
+          fi
+
+  arm64:
+    needs: release
+    if: needs.release.outputs.tag != ''
+    runs-on: ubuntu-24.04-arm
+    permissions:
+      contents: read
+      packages: read
+    outputs:
+      rebuild: ${{ steps.check.outputs.rebuild }}
+      label: ${{ steps.check.outputs.label }}
+    steps: *checks
+
+  rebuild:
+    needs: [release, amd64, arm64]
+    if: inputs.force || needs.amd64.outputs.rebuild == 'true' || needs.arm64.outputs.rebuild == 'true'
+    permissions:
+      contents: read
+      packages: write
+    # Shared with release-build.yml, so this never races a build of the same tag.
+    concurrency:
+      group: release-build-${{ needs.release.outputs.tag }}
+      cancel-in-progress: false
+    uses: ./.github/workflows/docker-build-push.yml
+    with:
+      tag-strategy: "release"
+      version: ${{ needs.release.outputs.tag }}
+      ref: refs/tags/${{ needs.release.outputs.tag }}
+      refresh-base: true
+      extra-labels: |
+        ${{ needs.amd64.outputs.label }}
+        ${{ needs.arm64.outputs.label }}
+      create-latest-tag: false
+      move-nightly-alias: false
+      cleanup-old-images: false
+    secrets: inherit
+
+  # The rebuild publishes only the release tag. This moves :latest and :nightly
+  # to it, also on a later day if a rebuild stopped after pushing the tag.
+  promote:
+    needs: [release, amd64, arm64, rebuild]
+    if: >-
+      !cancelled() && needs.amd64.result == 'success' && needs.arm64.result == 'success' &&
+      (needs.rebuild.result == 'success' || needs.rebuild.result == 'skipped')
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      packages: write
+    concurrency:
+      group: release-build-${{ needs.release.outputs.tag }}
+      cancel-in-progress: false
+    steps:
+      - *login
+      - name: Login to Docker Hub
+        id: dockerhub-login
+        continue-on-error: true
+        run: echo "${{ secrets.DOCKERHUB_TOKEN }}" | docker login -u tphakala --password-stdin
+
+      - name: Move stale aliases to the release image
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ needs.release.outputs.tag }}
+          DH_LOGIN: ${{ steps.dockerhub-login.outcome }}
+        run: |
+          set -euo pipefail
+          ghcr="ghcr.io/${GITHUB_REPOSITORY,,}"
+          digest() { docker buildx imagetools inspect "$1" --format '{{.Manifest.Digest}}'; }
+          source=$(digest "$ghcr:$TAG")
+          aliases=(latest podman-latest)
+          if [[ "$TAG" =~ ^[0-9]{8}$ ]]; then aliases+=(nightly podman-nightly); fi
+
+          sync_tags() {
+            local targets=() alias latest
+            for alias in "${aliases[@]}"; do
+              # An alias that cannot be read counts as stale: the write is repeatable.
+              if [[ "$(digest "$1:$alias" 2>/dev/null || true)" != "$source" ]]; then targets+=(-t "$1:$alias"); fi
+            done
+            (( ${#targets[@]} )) || return 0
+            # A release created in the meantime owns the aliases.
+            latest=$(gh release view --repo "$GITHUB_REPOSITORY" --json tagName --jq .tagName) || exit 1
+            if [[ "$latest" != "$TAG" ]]; then echo "::notice::Latest release changed to $latest"; exit 0; fi
+            docker buildx imagetools create "${targets[@]}" "$ghcr@$source"
+          }
+          sync_tags "$ghcr"
+          # Docker Hub is a mirror: a failure there is not fatal.
+          if [[ "$DH_LOGIN" != success ]] || ! sync_tags "tphakala/${GITHUB_REPOSITORY#*/}"; then
+            echo "::warning::Docker Hub aliases were not moved. The next check will retry."
+          fi

@@ -46,6 +46,26 @@ on:
         required: false
         type: number
         default: 14
+      ref:
+        description: "Git ref to build (default: the ref that triggered the run)"
+        required: false
+        type: string
+        default: ""
+      refresh-base:
+        description: "Rebuild the runtime base image without cache first"
+        required: false
+        type: boolean
+        default: false
+      move-nightly-alias:
+        description: "Release strategy: also move :nightly for a date-based version"
+        required: false
+        type: boolean
+        default: true
+      extra-labels:
+        description: "Additional image labels, one key=value per line"
+        required: false
+        type: string
+        default: ""
     outputs:
       version:
         description: "The version that was built"
@@ -70,6 +90,9 @@ jobs:
   # app builds from regenerating the same base tag.
   base:
     uses: ./.github/workflows/base-image.yml
+    with:
+      force: ${{ inputs.refresh-base }}
+      ref: ${{ inputs.ref }}
     secrets: inherit
 
   build:
@@ -88,6 +111,9 @@ jobs:
       - name: Checkout code
         uses: actions/checkout@v7
         with:
+          # Empty for every caller that passes no ref: checkout then uses the
+          # ref that triggered the run.
+          ref: ${{ inputs.ref }}
           fetch-depth: 0
 
       - name: Compute app version
@@ -109,6 +135,10 @@ jobs:
           fi
           echo "version=${APP_VERSION}" >> "$GITHUB_OUTPUT"
           echo "Baking app version: ${APP_VERSION}"
+          # The commit that was checked out. It differs from github.sha when a
+          # caller passes inputs.ref (the release image rebuild runs on main but
+          # builds the release tag).
+          echo "revision=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
 
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4
@@ -163,6 +193,7 @@ jobs:
           VERSION: ${{ inputs.version }}
           STRATEGY: ${{ inputs.tag-strategy }}
           WANT_LATEST: ${{ inputs.create-latest-tag }}
+          MOVE_NIGHTLY: ${{ inputs.move-nightly-alias }}
           PUSH_GHCR: ${{ inputs.push-to-ghcr }}
           PUSH_DH: ${{ inputs.push-to-dockerhub }}
           DH_LOGIN: ${{ steps.dockerhub-login.outcome }}
@@ -206,8 +237,10 @@ jobs:
               # Date-based release (YYYYMMDD): also move the :nightly alias so
               # the install.sh userbase that pins :nightly keeps receiving each
               # dated release. Gated to date tags so a stable vX.Y.Z release does
-              # not move :nightly.
-              if printf '%s' "$VERSION" | grep -qE '^[0-9]{8}$'; then
+              # not move :nightly. The release image rebuild turns this off and
+              # moves the aliases itself, after checking that the release is
+              # still the latest one.
+              if [ "$MOVE_NIGHTLY" = "true" ] && printf '%s' "$VERSION" | grep -qE '^[0-9]{8}$'; then
                 emit "${repo}:nightly"
                 emit "${repo}:podman-nightly"
               fi
@@ -295,9 +328,10 @@ jobs:
             org.opencontainers.image.title=birdnet-go
             org.opencontainers.image.source=https://github.com/${{ github.repository }}
             org.opencontainers.image.url=https://github.com/${{ github.repository }}
-            org.opencontainers.image.revision=${{ github.sha }}
+            org.opencontainers.image.revision=${{ steps.app-version.outputs.revision }}
             org.opencontainers.image.version=${{ inputs.version }}
             org.opencontainers.image.created=${{ steps.tags.outputs.created }}
+            ${{ inputs.extra-labels }}
           cache-from: |
             type=gha
             type=registry,ref=ghcr.io/${{ steps.repo-names.outputs.ghcr-repo }}:buildcache

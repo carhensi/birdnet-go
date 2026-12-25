@@ -16,4 +16,6 @@ Out of scope: vulnerabilities in third-party dependencies that are not exploitab
 
 ## Supported versions
 
-Only the latest release receives security fixes. Stable releases are date-tagged (YYYYMMDD); upgrade to the newest one. The `nightly` and `latest` container images track the default branch and receive fixes as they merge.
+Only the latest release receives security fixes. Stable releases are date-tagged (YYYYMMDD); upgrade to the newest one. The `latest` and `nightly` container images point at the newest release; the `dev` image tracks the default branch and receives fixes as they merge.
+
+The container image of the latest release is checked every day. When Debian has published updates for packages in it, the image is rebuilt from the same release source and published again under the same tags, so pulling the image you already use is enough to get them.
