@@ -1,0 +1,20 @@
+name: Seed test image
+
+# Throwaway helper for testing image-security.yml in a fork: copies the upstream
+# release image into this repository's registry, so the fork has the same image
+# to scan and rebuild. Not part of any pull request.
+on:
+  push:
+    branches: [test/seed-release-image]
+
+permissions:
+  contents: read
+  packages: write
+
+jobs:
+  seed:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4
+      - run: echo "${{ secrets.GITHUB_TOKEN }}" | docker login ghcr.io -u "${{ github.actor }}" --password-stdin
+      - run: docker buildx imagetools create -t "ghcr.io/${GITHUB_REPOSITORY,,}:20261122" ghcr.io/tphakala/birdnet-go:20261122
